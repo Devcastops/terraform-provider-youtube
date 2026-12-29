@@ -6,6 +6,10 @@ package provider
 import (
 	"context"
 	"fmt"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"google.golang.org/api/googleapi"
+	"os"
 
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -30,6 +34,11 @@ type VideoResource struct {
 
 // VideoResourceModel describes the resource data model.
 type VideoResourceModel struct {
+	Source      types.String `tfsdk:"source"`
+	Privacy     types.String `tfsdk:"initial_privacy"`
+	Category    types.String `tfsdk:"category_id"`
+	Kids        types.Bool   `tfsdk:"made_for_kids"`
+	Synthetic   types.Bool   `tfsdk:"synthetic_media"`
 	Id          types.String `tfsdk:"id"`
 	Res         types.String `tfsdk:"res"`
 	Title       types.String `tfsdk:"title"`
@@ -46,16 +55,18 @@ func (d *VideoResource) Schema(ctx context.Context, req resource.SchemaRequest, 
 		MarkdownDescription: "Video resource",
 
 		Attributes: map[string]schema.Attribute{
-			"id": schema.StringAttribute{
-				MarkdownDescription: "Id of the youtube video",
-				Required:            true,
-			},
+			"id":              schema.StringAttribute{Optional: true, Computed: true, MarkdownDescription: "Video ID. Omit for uploads.", PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
+			"source":          schema.StringAttribute{Optional: true, MarkdownDescription: "Local MP4 path for a new upload."},
+			"initial_privacy": schema.StringAttribute{Optional: true, MarkdownDescription: "Upload visibility (private by default, unlisted or public)."},
+			"category_id":     schema.StringAttribute{Optional: true, MarkdownDescription: "Video category ID for uploads."},
+			"made_for_kids":   schema.BoolAttribute{Optional: true, MarkdownDescription: "Audience declaration for uploads."},
+			"synthetic_media": schema.BoolAttribute{Optional: true, MarkdownDescription: "Synthetic media declaration for uploads."},
 			"title": schema.StringAttribute{
 				MarkdownDescription: "Title of the youtube video",
 				Required:            true,
 			},
 			"description": schema.StringAttribute{
-				MarkdownDescription: "Title of the youtube video",
+				MarkdownDescription: "Description of the youtube video",
 				Required:            true,
 			},
 			"res": schema.StringAttribute{
@@ -113,7 +124,7 @@ func (d *VideoResource) Read(ctx context.Context, req resource.ReadRequest, resp
 		"topicDetails",
 	}).Id(data.Id.ValueString())
 
-	response, err := call.Do()
+	response, err := call.Context(ctx).Do()
 	if err != nil {
 		resp.Diagnostics.AddError(
 			"Unable to get Video",
@@ -121,7 +132,7 @@ func (d *VideoResource) Read(ctx context.Context, req resource.ReadRequest, resp
 		)
 		return
 	}
-	if len(response.Items) < 1 {
+	if len(response.Items) < 1 || response.Items[0].Snippet == nil {
 		resp.Diagnostics.AddError(
 			"Unable to get Video",
 			"no videos found for ID",
@@ -141,10 +152,69 @@ func (d *VideoResource) Read(ctx context.Context, req resource.ReadRequest, resp
 
 // Create implements resource.Resource.
 func (d *VideoResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
-	resp.Diagnostics.AddError(
-		"Creation not supported",
-		"Please use an import block, as youtube videos cant be ",
-	)
+	var data VideoResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &data)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !data.Id.IsUnknown() && !data.Id.IsNull() {
+		resp.Diagnostics.AddError("Existing video ID", "Import existing videos instead of creating them.")
+		return
+	}
+	v, err := d.upload(ctx, data)
+	if err != nil {
+		resp.Diagnostics.AddError("Unable to upload video", err.Error())
+		return
+	}
+	data.Id = types.StringValue(v.Id)
+	data.Res = types.StringValue(fmt.Sprintf("%+v", v.Snippet))
+	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+}
+
+func (d *VideoResource) upload(ctx context.Context, data VideoResourceModel) (*youtube.Video, error) {
+	privacy := data.Privacy.ValueString()
+	if data.Privacy.IsNull() {
+		privacy = "private"
+	}
+	if privacy != "private" && privacy != "public" && privacy != "unlisted" {
+		return nil, fmt.Errorf("initial_privacy must be private, unlisted or public")
+	}
+	if data.Source.ValueString() == "" || data.Category.ValueString() == "" || data.Kids.IsNull() || data.Synthetic.IsNull() {
+		return nil, fmt.Errorf("new videos require source, category_id, made_for_kids and synthetic_media")
+	}
+	f, err := os.Open(data.Source.ValueString())
+	if err != nil {
+		return nil, fmt.Errorf("cannot open source MP4")
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		return nil, fmt.Errorf("expected a nonempty source file")
+	}
+	body := &youtube.Video{
+		Snippet: &youtube.VideoSnippet{Title: data.Title.ValueString(), Description: data.Description.ValueString(), CategoryId: data.Category.ValueString()},
+		Status:  &youtube.VideoStatus{PrivacyStatus: privacy, SelfDeclaredMadeForKids: data.Kids.ValueBool(), ContainsSyntheticMedia: data.Synthetic.ValueBool(), ForceSendFields: []string{"SelfDeclaredMadeForKids", "ContainsSyntheticMedia"}},
+	}
+	v, err := d.client.Videos.Insert([]string{"snippet", "status"}, body).Media(f, googleapi.ContentType("video/mp4")).Context(ctx).Do()
+	if err != nil || v.Id == "" {
+		return nil, fmt.Errorf("upload not confirmed. Check the channel before retrying to avoid duplicates")
+	}
+	return v, nil
+}
+
+func (d *VideoResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return
+	}
+	var old, next VideoResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &old)...)
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &next)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !old.Id.Equal(next.Id) || !old.Source.Equal(next.Source) || !old.Privacy.Equal(next.Privacy) || !old.Kids.Equal(next.Kids) || !old.Synthetic.Equal(next.Synthetic) || !old.Category.Equal(next.Category) {
+		resp.Diagnostics.AddError("Upload settings cannot be changed", "Only title and description can be edited. Import a different ID or use a separate resource for a new upload.")
+	}
 }
 
 // Delete implements resource.Resource.
@@ -162,53 +232,27 @@ func (d *VideoResource) Update(ctx context.Context, req resource.UpdateRequest, 
 		return
 	}
 
-	call := d.client.Videos.List([]string{
-		"contentDetails",
-		// "fileDetails",
-		"id",
-		"liveStreamingDetails",
-		"localizations",
-		// "paidProductPlacementDetails",
-		"player",
-		// "processingDetails",
-		"recordingDetails",
-		"snippet",
-		"statistics",
-		"status",
-		// "suggestions",
-		"topicDetails",
-	}).Id(data.Id.ValueString())
-
-	response, err := call.Do()
+	v, err := d.edit(ctx, data)
 	if err != nil {
-		resp.Diagnostics.AddError(
-			"Unable to get Video",
-			err.Error(),
-		)
+		resp.Diagnostics.AddError("Unable to update video", err.Error())
 		return
 	}
-	if len(response.Items) < 1 {
-		resp.Diagnostics.AddError(
-			"Unable to get Video",
-			"no videos found for ID",
-		)
-		return
-	}
-	response.Items[0].Snippet.Description = data.Description.ValueString()
-
-	updateCall := d.client.Videos.Update([]string{
-		"snippet"}, response.Items[0])
-
-	updateRes, err := updateCall.Do()
-	if err != nil {
-		resp.Diagnostics.AddError(
-			"Unable to get Video",
-			err.Error(),
-		)
-		return
-	}
-	data.Res = types.StringValue(fmt.Sprintf("%+v", updateRes))
+	data.Res = types.StringValue(fmt.Sprintf("%+v", v.Snippet))
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+}
+
+func (d *VideoResource) edit(ctx context.Context, data VideoResourceModel) (*youtube.Video, error) {
+	id := data.Id.ValueString()
+	res, err := d.client.Videos.List([]string{"snippet"}).Id(id).Context(ctx).Do()
+	if err != nil || len(res.Items) != 1 || res.Items[0].Snippet == nil {
+		return nil, fmt.Errorf("cannot read existing video metadata")
+	}
+	s := res.Items[0].Snippet
+	body := &youtube.Video{Id: id, Snippet: &youtube.VideoSnippet{
+		Title: data.Title.ValueString(), Description: data.Description.ValueString(), ForceSendFields: []string{"Description"},
+		CategoryId: s.CategoryId, Tags: s.Tags, DefaultLanguage: s.DefaultLanguage, DefaultAudioLanguage: s.DefaultAudioLanguage,
+	}}
+	return d.client.Videos.Update([]string{"snippet"}, body).Context(ctx).Do()
 }
 
 // ImportState implements resource.ResourceWithImportState.
