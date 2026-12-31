@@ -48,3 +48,18 @@ In order to run the full suite of Acceptance tests, run `make testacc`.
 ```shell
 make testacc
 ```
+
+## Playlists
+
+See the [playlist and membership example](examples/resources/youtube_playlist/resource.tf).
+Use an OAuth token with YouTube write access. Supply a title, a description (empty
+is allowed) and a privacy status of private, unlisted or public. Memberships append
+videos without managing their order. Each resource tracks one entry, including
+when the same video appears twice. Changing either reference replaces the entry.
+Removing an entry leaves the original video intact. Deleting a playlist removes
+the entire list, including entries added outside Terraform.
+
+Import a playlist by playlist ID and a membership by playlist item ID.
+
+    terraform import youtube_playlist.tutorials PLAYLIST_ID
+    terraform import youtube_playlist_item.intro PLAYLIST_ITEM_ID
