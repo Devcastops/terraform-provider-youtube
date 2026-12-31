@@ -83,6 +83,7 @@ func (p *YoutubeProvider) Configure(ctx context.Context, req provider.ConfigureR
 func (p *YoutubeProvider) Resources(ctx context.Context) []func() resource.Resource {
 	return []func() resource.Resource{
 		NewVideoResource,
+		NewPlaylistResource, NewPlaylistItemResource,
 	}
 }
 
